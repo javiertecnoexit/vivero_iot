@@ -56,10 +56,11 @@ void settingsInit() {
 
     String apPass = prefs.getString("ap_pass", "");
     apPass.toCharArray(s_apPass, sizeof(s_apPass));
-    String claim = prefs.getString("claim_code", "");
+    // Si la clave no existe en NVS se usa el claim_code de fábrica (config.h).
+    String claim = prefs.getString("claim_code", DEFAULT_CLAIM_CODE);
     claim.toCharArray(s_claimCode, sizeof(s_claimCode));
 
-    String url = prefs.getString("backend_url", "");
+    String url = prefs.getString("backend_url", DEFAULT_BACKEND_URL);
     url.toCharArray(s_backendUrl, sizeof(s_backendUrl));
     String wsUrl = prefs.getString("ws_url", "");
     wsUrl.toCharArray(s_wsUrl, sizeof(s_wsUrl));
@@ -153,8 +154,12 @@ void settingsFactoryReset() {
     s_deviceId[0] = '\0';
     s_apiToken[0] = '\0';
     s_apPass[0] = '\0';
-    s_claimCode[0] = '\0';
-    s_backendUrl[0] = '\0';
+    // Restaurar los defaults compilados (no vacío): tras un reset el equipo
+    // queda listo para reclamarse solo apenas se le cargue el WiFi.
+    strncpy(s_claimCode, DEFAULT_CLAIM_CODE, sizeof(s_claimCode) - 1);
+    s_claimCode[sizeof(s_claimCode) - 1] = '\0';
+    strncpy(s_backendUrl, DEFAULT_BACKEND_URL, sizeof(s_backendUrl) - 1);
+    s_backendUrl[sizeof(s_backendUrl) - 1] = '\0';
     s_wsUrl[0] = '\0';
     s_timezoneOffsetMin = -180;
     s_configSource = ConfigSource::BACKEND;

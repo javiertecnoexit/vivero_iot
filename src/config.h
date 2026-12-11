@@ -251,6 +251,16 @@ enum class OperationMode : uint8_t {
 // ----------------------------------------------------------------------------
 // Capa de red / backend
 // ----------------------------------------------------------------------------
+// Valores de fábrica compilados. Se usan SOLO si la clave no existe en NVS,
+// así que un equipo ya provisionado (o uno al que le borraste el campo desde
+// el portal) no los recibe. Objetivo: grabar una placa y que solo haya que
+// cargarle el WiFi para que se reclame sola.
+//
+// El claim_code es el global de fábrica y NO es secreto: el propio backend lo
+// publica en /health. La identidad real la da la MAC al reclamar.
+#define DEFAULT_BACKEND_URL    "https://web1.displaysur.online"
+#define DEFAULT_CLAIM_CODE     "VIVERO-01"
+
 #define CLOUD_CYCLE_DEFAULT_MS  300000UL // 5 minutos
 #define CLOUD_BACKOFF_BASE_S    30
 #define CLOUD_BACKOFF_MAX_MS    1800000UL
