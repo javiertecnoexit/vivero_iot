@@ -4,6 +4,7 @@
 #include <DNSServer.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -46,11 +47,19 @@ static bool     s_timeout = false;
 static bool     s_warned = false;
 static bool     s_running = false;
 static bool     s_exitRequested = false;
+static uint32_t s_exitAtMs = 0UL;
 static bool     s_restartPending = false;
 static uint32_t s_restartAtMs = 0UL;
+static bool     s_routesRegistered = false;
 static char     s_apIp[16] = {0};
 static char     s_apSsid[33] = {0};
 static char     s_apPassword[64] = {0};
+
+// Tras responder /save o salir de MANTENIMIENTO el portal no se cierra en el
+// acto: se espera este margen para que el navegador reciba la respuesta HTTP
+// completa antes de bajar el AP (checklist de revisión §3.2; mismo motivo que
+// el reinicio diferido de los resets).
+#define PORTAL_EXIT_GRACE_MS 1000UL
 
 // Prueba de canal desde el portal (una por vez, auto-off).
 static int8_t   s_testChannel = -1;
@@ -60,6 +69,25 @@ static String hhmmString(uint8_t hour, uint8_t minute) {
     char buf[6];
     snprintf(buf, sizeof(buf), "%02u:%02u", (unsigned)hour, (unsigned)minute);
     return String(buf);
+}
+
+// Escapa valores dinámicos antes de meterlos en HTML (atributos value='...' y
+// texto). Un SSID con apóstrofo o `<` (válido en WiFi) rompía el formulario o
+// permitía inyectar HTML en el portal.
+static String htmlEscape(const String& in) {
+    String out;
+    out.reserve(in.length() + 8);
+    for (size_t i = 0; i < in.length(); i++) {
+        switch (in[i]) {
+            case '&':  out += "&amp;"; break;
+            case '<':  out += "&lt;"; break;
+            case '>':  out += "&gt;"; break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default:   out += in[i]; break;
+        }
+    }
+    return out;
 }
 
 // Dias de la semana de un horario (bit 0 = lunes).
@@ -237,15 +265,19 @@ static String buildIndexHtml() {
     html += "<form method='POST' action='/save'>";
     html += "<h2>Red WiFi</h2>";
     html += "<label>SSID</label>";
-    html += "<input name='wifi_ssid' maxlength='32' value='" + String(settingsGetWifiSsid()) + "'>";
+    html += "<input name='wifi_ssid' maxlength='32' value='" +
+            htmlEscape(String(settingsGetWifiSsid())) + "'>";
     html += "<label>Contrasena</label>";
     html += "<input name='wifi_pass' type='password' maxlength='63'>";
-    html += "<div style='font-size:.85em;color:#666'>Dejar vacio para "
-            "conservar la contrasena guardada.</div>";
+    html += "<div style='font-size:.85em;color:#666'>SSID vacio = conservar la "
+            "red guardada. Clave vacia = conservar la contrasena guardada. "
+            "Para borrar el WiFi usa la seccion Mantenimiento.</div>";
 
     html += "<h2>Punto de acceso (AP)</h2>";
-    html += "<div class='zone'><b>SSID actual:</b> " + String(configPortalGetSsid()) +
-            "<br><b>Clave actual:</b> " + String(configPortalGetPassword()) + "</div>";
+    html += "<div class='zone'><b>SSID actual:</b> " +
+            htmlEscape(String(configPortalGetSsid())) +
+            "<br><b>Clave actual:</b> " +
+            htmlEscape(String(configPortalGetPassword())) + "</div>";
     html += "<label>Nueva clave del AP</label>";
     html += "<input type='password' name='ap_pass' maxlength='63'>";
     html += "<div style='font-size:.85em;color:#666'>Dejar vacio para conservar. "
@@ -256,12 +288,12 @@ static String buildIndexHtml() {
     html += "<h2>Backend (nube)</h2>";
     html += "<label>URL del backend (ej: http://192.168.1.50:8000)</label>";
     html += "<input name='backend_url' maxlength='200' value='" +
-            String(settingsGetBackendUrl()) + "'>";
+            htmlEscape(String(settingsGetBackendUrl())) + "'>";
     html += "<div style='font-size:.85em;color:#666'>Dejar vacio para desactivar "
             "la nube (riego local por horario/umbral).</div>";
     html += "<label>URL WebSocket (ej: ws://192.168.1.50:8000/ws/device)</label>";
     html += "<input name='ws_url' maxlength='200' value='" +
-            String(settingsGetWsUrl()) + "'>";
+            htmlEscape(String(settingsGetWsUrl())) + "'>";
     html += "<div style='font-size:.85em;color:#666'>Vacio = derivarla del backend. "
             "El claim puede sobrescribirla. Acepta ws:// y wss://.</div>";
 
@@ -290,7 +322,8 @@ static String buildIndexHtml() {
     html += "<b>Perfil del backend:</b> " +
             String(backendProfileExists() ? "guardado" : "sin datos") + "<br>";
     html += "<b>Device ID:</b> " +
-            String(settingsGetDeviceId()[0] ? settingsGetDeviceId() : "(sin reclamar)") +
+            htmlEscape(String(settingsGetDeviceId()[0] ? settingsGetDeviceId()
+                                                         : "(sin reclamar)")) +
             "<br>";
     html += "<b>Token API:</b> " +
             String(settingsHasDeviceIdentity() ? "configurado" : "sin configurar") + "<br>";
@@ -302,12 +335,12 @@ static String buildIndexHtml() {
     html += "<b>Colas WS:</b> " + String((unsigned)wsPendingSamples()) +
             " muestras, " + String((unsigned)wsPendingEvents()) + " eventos<br>";
     if (wsLastError()[0] != '\0') {
-        html += "<b>Ultimo error WS:</b> " + String(wsLastError()) + "<br>";
+        html += "<b>Ultimo error WS:</b> " + htmlEscape(String(wsLastError())) + "<br>";
     }
     html += "</div>";
     html += "<label>Claim code (alta en el backend)</label>";
     html += "<input name='claim_code' maxlength='32' value='" +
-            String(settingsGetClaimCode()) + "'>";
+            htmlEscape(String(settingsGetClaimCode())) + "'>";
     html += "<div style='font-size:.85em;color:#666'>Se guarda en NVS. El alta "
             "contra el backend se completa en el hito de WebSocket.</div>";
 
@@ -427,8 +460,8 @@ static String buildIndexHtml() {
 
     html += "<h2>Calibracion de humedad por zona</h2>";
     html += "<div style='font-size:.85em;color:#666'>El modulo de humedad se "
-            "energiza solo durante la lectura (25 ms + 12 muestras). El valor "
-            "ADC se actualiza en vivo cada 1,5 s.</div>";
+            "energiza solo durante la lectura (300 ms de estabilizacion + 12 "
+            "muestras). El valor ADC se actualiza en vivo cada 1,5 s.</div>";
     for (uint8_t z = 0; z < subZones && z < MAX_SUBSTRATE_ZONES; z++) {
         const ZoneCalibration c = calibrationGet(z);
         html += "<div class='zone'><b>Zona sustrato " + String(z + 1) + "</b>";
@@ -624,6 +657,11 @@ static bool parseFloatRange(const String& text, float minValue, float maxValue,
     if (end == value.c_str() || *end != '\0') {
         return false;
     }
+    // "nan" pasa las comparaciones de rango (todo es false con NaN): rechazarlo
+    // explícitamente. "inf" cae por el rango, pero también se excluye acá.
+    if (!isfinite(parsed)) {
+        return false;
+    }
     if (parsed < minValue || parsed > maxValue) {
         return false;
     }
@@ -741,8 +779,27 @@ static void applyChannelScheduleForm(RelayChannel channel, const String& base,
 static void handleSave() {
     s_lastActivityMs = millis();
 
-    const String ssid = s_server.arg("wifi_ssid");
+    String ssid = s_server.arg("wifi_ssid");
     const String pass = s_server.arg("wifi_pass");
+
+    // Validación de entrada antes de tocar NVS (límites del receptor: SSID 32
+    // bytes, clave WPA2 63). Un exceso se rechaza entero en vez de truncar en
+    // silencio para que el usuario vea el error.
+    if (ssid.length() > SETTINGS_SSID_MAX) {
+        s_server.send(400, "text/plain; charset=utf-8",
+                      "SSID demasiado largo (maximo 32 caracteres)");
+        return;
+    }
+    if (pass.length() > SETTINGS_PASS_MAX) {
+        s_server.send(400, "text/plain; charset=utf-8",
+                      "Clave WiFi demasiado larga (maximo 63 caracteres)");
+        return;
+    }
+    // SSID vacío = conservar la red guardada (igual que la contraseña). Para
+    // borrar el WiFi existe "Borrar solo WiFi".
+    if (ssid.length() == 0 && settingsGetWifiSsid()[0] != '\0') {
+        ssid = settingsGetWifiSsid();
+    }
 
     // Guardar la contraseña SOLO si se escribió algo; si el campo viene vacío
     // se conserva la guardada (evita borrarla al guardar otros cambios).
@@ -762,24 +819,37 @@ static void handleSave() {
         }
     }
 
-    const String backendUrl = s_server.arg("backend_url");
-    settingsSetBackendUrl(backendUrl.c_str());
+    String backendUrl = s_server.arg("backend_url");
+    backendUrl.trim();
+    if (backendUrl.length() == 0 ||
+        (backendUrl.length() <= SETTINGS_BACKEND_URL_MAX &&
+         (backendUrl.startsWith("http://") || backendUrl.startsWith("https://")))) {
+        settingsSetBackendUrl(backendUrl.c_str());
+    } else {
+        Serial.println("[PORTAL] backend_url invalida (http:// o https://, max 200): se conserva");
+    }
 
-    const String wsUrl = s_server.arg("ws_url");
-    String wsUrlTrimmed = wsUrl;
+    String wsUrlTrimmed = s_server.arg("ws_url");
     wsUrlTrimmed.trim();
     if (wsUrlTrimmed.length() == 0 ||
-        wsUrlTrimmed.startsWith("ws://") || wsUrlTrimmed.startsWith("wss://")) {
+        (wsUrlTrimmed.length() <= SETTINGS_WS_URL_MAX &&
+         (wsUrlTrimmed.startsWith("ws://") || wsUrlTrimmed.startsWith("wss://")))) {
         settingsSetWsUrl(wsUrlTrimmed.c_str());
         if (wsUrlTrimmed.startsWith("wss://")) {
             Serial.println("[PORTAL] ws_url wss:// guardada (TLS habilitado)");
         }
     } else {
-        Serial.println("[PORTAL] ws_url invalida (debe empezar con ws:// o wss://): se conserva");
+        Serial.println("[PORTAL] ws_url invalida (debe empezar con ws:// o wss://, max 200): se conserva");
     }
 
     if (s_server.hasArg("claim_code")) {
-        settingsSetClaimCode(s_server.arg("claim_code").c_str());
+        String claim = s_server.arg("claim_code");
+        claim.trim();
+        if (claim.length() <= SETTINGS_CLAIM_MAX) {
+            settingsSetClaimCode(claim.c_str());
+        } else {
+            Serial.println("[PORTAL] claim_code demasiado largo (max 32): se conserva");
+        }
     }
 
     // Fuente de configuración: se aplica después de guardar el perfil local,
@@ -896,22 +966,26 @@ static void handleSave() {
     }
 
     // Calibración: para cada zona configurada leer dry/wet del form (0 = no
-    // tocado → conserva el valor previo). Se valida dry != wet (si fueran
-    // iguales el porcentaje sería siempre 50 %, ver rawToPercent).
+    // tocado → conserva el valor previo). Se valida el rango ADC (0-4095) y
+    // dry != wet (si fueran iguales el porcentaje sería siempre 50 %).
     for (uint8_t z = 0; z < settingsGetSubstrateZones() && z < MAX_SUBSTRATE_ZONES; z++) {
         const String dry = s_server.arg("dry" + String(z));
         const String wet = s_server.arg("wet" + String(z));
         if (dry.length() > 0 && wet.length() > 0) {
-            const uint16_t d = (uint16_t)dry.toInt();
-            const uint16_t w = (uint16_t)wet.toInt();
-            if (d != w) {
+            uint32_t dVal = 0;
+            uint32_t wVal = 0;
+            if (!parseUnsigned(dry, 0, 4095, dVal) ||
+                !parseUnsigned(wet, 0, 4095, wVal)) {
+                Serial.printf("[PORTAL] Zona %u: calibracion invalida (ADC 0-4095): se conserva\n",
+                              z);
+            } else if (dVal != wVal) {
                 ZoneCalibration c = calibrationGet(z);
-                c.dryRaw = d;
-                c.wetRaw = w;
+                c.dryRaw = (uint16_t)dVal;
+                c.wetRaw = (uint16_t)wVal;
                 calibrationSet(z, c);  // marca calibrado=true (§8.4)
             } else {
                 Serial.printf("[PORTAL] Zona %u: calibración ignorada (dry==wet=%u)\n",
-                              z, (unsigned int)d);
+                              z, (unsigned int)dVal);
             }
         }
     }
@@ -963,19 +1037,36 @@ static void handleSave() {
         return;
     }
 
+    if (!settingsHasWifiCredentials()) {
+        // Sin WiFi no se puede salir del portal: operar en NORMAL quedaría sin
+        // red y sin forma obvia de reabrirlo. En PORTAL la automatización sigue.
+        s_server.send(200, "text/html; charset=utf-8",
+                      "<html><body><h2>Cambios guardados</h2>"
+                      "<p>Sin red WiFi configurada: el equipo sigue en modo Portal y "
+                      "la automatizacion continua activa. Carga el WiFi para salir a "
+                      "modo Normal.</p><p><a href='/'>Volver al portal</a></p></body></html>");
+        Serial.println("[PORTAL] Cambios guardados sin WiFi: sigue en PORTAL");
+        return;
+    }
+
     s_server.send(200, "text/html; charset=utf-8",
                   "<html><body><h2>Cambios guardados</h2>"
                   "<p>El dispositivo vuelve al modo Normal sin reiniciar. "
                   "La automatizacion sigue activa.</p></body></html>");
-    Serial.println("[PORTAL] Cambios guardados → saliendo del portal sin reiniciar");
+    Serial.println("[PORTAL] Cambios guardados → saliendo del portal (cierre diferido)");
     s_exitRequested = true;
+    s_exitAtMs = millis() + PORTAL_EXIT_GRACE_MS;
 }
 
 static void handleSoilRaw() {
     s_lastActivityMs = millis();
-    const uint8_t zone = (uint8_t)s_server.arg("zone").toInt();
+    uint32_t zone = 0;
+    if (!parseUnsigned(s_server.arg("zone"), 0, MAX_SUBSTRATE_ZONES - 1, zone)) {
+        s_server.send(400, "text/plain; charset=utf-8", "Zona invalida");
+        return;
+    }
     // Energiza, estabiliza, lee y apaga (no deja el módulo alimentado).
-    const uint16_t raw = sensorsReadSoilRawAdc(zone);
+    const uint16_t raw = sensorsReadSoilRawAdc((uint8_t)zone);
     char json[32];
     snprintf(json, sizeof(json), "{\"raw\":%u}", (unsigned int)raw);
     s_server.send(200, "application/json", json);
@@ -1051,8 +1142,10 @@ static void handleFactoryReset() {
 static void handleTest() {
     s_lastActivityMs = millis();
 
-    const int value = s_server.arg("ch").toInt();
-    if (value < 0 || value >= RELAY_CHANNEL_COUNT) {
+    // Parseo estricto: antes .toInt() convertía "abc" (o el argumento ausente)
+    // en 0 y disparaba una prueba sobre riego_z1.
+    uint32_t value = 0;
+    if (!parseUnsigned(s_server.arg("ch"), 0, RELAY_CHANNEL_COUNT - 1, value)) {
         s_server.send(400, "text/plain; charset=utf-8", "Canal invalido");
         return;
     }
@@ -1193,12 +1286,15 @@ static void handleMaintenance() {
         stopChannelTest();
         windowAbortMotion();   // estado de ventana consistente al volver a NORMAL
         relayAllOff();
-        stateMachineExitMaintenance();
-        s_exitRequested = true;  // configPortalUpdate cierra el AP y reanuda STA
+        // El cambio de modo y el cierre del AP se hacen en configPortalUpdate
+        // cuando vence el margen de gracia: así el navegador recibe completa la
+        // respuesta "Saliendo de mantenimiento...".
+        s_exitRequested = true;
+        s_exitAtMs = millis() + PORTAL_EXIT_GRACE_MS;
         s_server.send(200, "text/plain; charset=utf-8",
                       "Saliendo de mantenimiento: vuelve a NORMAL y se reanuda la "
                       "automatizacion.");
-        Serial.println("[PORTAL] Salida de MANTENIMIENTO → NORMAL sin reiniciar");
+        Serial.println("[PORTAL] Salida de MANTENIMIENTO → NORMAL pedida (cierre diferido)");
         return;
     }
 
@@ -1265,6 +1361,45 @@ static void handleNotFound() {
 // Ciclo de vida del portal
 // ----------------------------------------------------------------------------
 
+// Clave WPA2 valida: 8..63 caracteres ASCII imprimibles (lo mismo que exige
+// WiFi.softAP). Se usa al cargar NVS y como defensa antes de levantar el AP.
+static bool apPasswordLooksValid(const char* pass) {
+    if (pass == nullptr) {
+        return false;
+    }
+    const size_t len = strlen(pass);
+    if (len < AP_PASSWORD_MIN_LEN || len > SETTINGS_AP_PASS_MAX) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        const unsigned char c = (unsigned char)pass[i];
+        if (c < 0x20 || c > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// WebServer::stop() no libera los handlers registrados: si se llamara a on()
+// en cada apertura del portal, cada AP nuevo dejaría handlers en heap para
+// siempre. Se registran una sola vez sobre el servidor estático.
+static void registerPortalRoutes() {
+    if (s_routesRegistered) {
+        return;
+    }
+    s_routesRegistered = true;
+    s_server.on("/", HTTP_GET, handleRoot);
+    s_server.on("/save", HTTP_POST, handleSave);
+    s_server.on("/wifi-reset", HTTP_POST, handleWifiReset);
+    s_server.on("/factory-reset", HTTP_POST, handleFactoryReset);
+    s_server.on("/api/soil-raw", HTTP_GET, handleSoilRaw);
+    s_server.on("/api/test", HTTP_GET, handleTest);
+    s_server.on("/api/sensors", HTTP_GET, handleSensors);
+    s_server.on("/api/alarm", HTTP_GET, handleAlarm);
+    s_server.on("/api/maintenance", HTTP_GET, handleMaintenance);
+    s_server.onNotFound(handleNotFound);
+}
+
 void configPortalStart() {
     if (s_running) {
         return;
@@ -1276,15 +1411,29 @@ void configPortalStart() {
 
     // Clave WPA2: la guardada desde el portal o, si no hay, la inicial
     // derivada de la MAC (>= 8 caracteres). Siempre visible en la OLED.
+    // Si la guardada en NVS quedara inválida (corrupción/versión vieja), se
+    // usa la derivada: nunca dejar el AP sin levantar por una mala clave.
+    const String derivedPassword = String("vivero") + mac.substring(mac.length() - 6);
     String apPassword;
-    if (settingsGetApPassword()[0] != '\0') {
+    if (apPasswordLooksValid(settingsGetApPassword())) {
         apPassword = settingsGetApPassword();
     } else {
-        apPassword = String("vivero") + mac.substring(mac.length() - 6);
+        apPassword = derivedPassword;
+        if (settingsGetApPassword()[0] != '\0') {
+            Serial.println("[PORTAL] Clave AP guardada invalida: uso la derivada de la MAC");
+        }
     }
 
     WiFi.mode(WIFI_AP);  // Un solo modo a la vez (regla 2 de CLINE.md)
-    WiFi.softAP(ssid.c_str(), apPassword.c_str());
+    bool apOk = WiFi.softAP(ssid.c_str(), apPassword.c_str());
+    if (!apOk && apPassword != derivedPassword) {
+        Serial.println("[PORTAL] WiFi.softAP fallo con la clave guardada: reintento con la derivada");
+        apPassword = derivedPassword;
+        apOk = WiFi.softAP(ssid.c_str(), apPassword.c_str());
+    }
+    if (!apOk) {
+        Serial.println("[PORTAL] ERROR: WiFi.softAP no pudo iniciar el AP");
+    }
     strncpy(s_apIp, WiFi.softAPIP().toString().c_str(), sizeof(s_apIp) - 1);
     s_apIp[sizeof(s_apIp) - 1] = '\0';
     strncpy(s_apSsid, ssid.c_str(), sizeof(s_apSsid) - 1);
@@ -1292,29 +1441,24 @@ void configPortalStart() {
     strncpy(s_apPassword, apPassword.c_str(), sizeof(s_apPassword) - 1);
     s_apPassword[sizeof(s_apPassword) - 1] = '\0';
 
-    s_server.on("/", HTTP_GET, handleRoot);
-    s_server.on("/save", HTTP_POST, handleSave);
-    s_server.on("/wifi-reset", HTTP_POST, handleWifiReset);
-    s_server.on("/factory-reset", HTTP_POST, handleFactoryReset);
-    s_server.on("/api/soil-raw", HTTP_GET, handleSoilRaw);
-    s_server.on("/api/test", HTTP_GET, handleTest);
-    s_server.on("/api/sensors", HTTP_GET, handleSensors);
-    s_server.on("/api/alarm", HTTP_GET, handleAlarm);
-    s_server.on("/api/maintenance", HTTP_GET, handleMaintenance);
-    s_server.onNotFound(handleNotFound);
+    registerPortalRoutes();
     s_server.begin();
 
     // DNS cautivo: cualquier nombre resuelve a la IP del AP.
-    s_dnsServer.start(53, "*", WiFi.softAPIP());
+    if (!s_dnsServer.start(53, "*", WiFi.softAPIP())) {
+        Serial.println("[PORTAL] ERROR: no se pudo iniciar el DNS cautivo");
+    }
 
     s_lastActivityMs = millis();
     s_timeout = false;
     s_warned = false;
     s_exitRequested = false;
+    s_exitAtMs = 0UL;
     s_restartPending = false;
     s_running = true;
 
-    Serial.printf("[PORTAL] AP iniciado: %s (IP: %s)\n",
+    Serial.printf("[PORTAL] %s: %s (IP: %s)\n",
+                  apOk ? "AP iniciado" : "AP ERROR",
                   ssid.c_str(), WiFi.softAPIP().toString().c_str());
 }
 
@@ -1329,6 +1473,7 @@ void configPortalStop() {
     WiFi.mode(WIFI_OFF);
     s_running = false;
     s_exitRequested = false;
+    s_exitAtMs = 0UL;
     s_apIp[0] = '\0';
     s_apSsid[0] = '\0';
     s_apPassword[0] = '\0';
@@ -1354,11 +1499,18 @@ void configPortalUpdate() {
         stateMachineRestart();
     }
 
-    // Guardar cambios: el handler marcó la salida. Se cierra el portal acá,
-    // fuera del handler HTTP, para que la respuesta llegue al navegador.
-    if (s_exitRequested) {
+    // Guardar cambios / salir de mantenimiento: el handler marcó la salida.
+    // Se espera el margen de gracia para que la respuesta HTTP llegue al
+    // navegador antes de bajar el AP, y recién ahí se cambia de modo. La
+    // transición real de estado queda fuera del handler HTTP.
+    if (s_exitRequested && (int32_t)(millis() - s_exitAtMs) >= 0) {
+        const OperationMode exitingMode = stateMachineGetMode();
         configPortalStop();
-        stateMachineExitConfig();
+        if (exitingMode == OperationMode::MANTENIMIENTO) {
+            stateMachineExitMaintenance();
+        } else {
+            stateMachineExitConfig();
+        }
         return;
     }
 

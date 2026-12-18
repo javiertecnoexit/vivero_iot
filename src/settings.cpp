@@ -33,6 +33,69 @@ static uint16_t s_enabledChannelsMask = SETTINGS_DEFAULT_CHANNELS_MASK;
 static float s_bedTargetC = DEFAULT_BED_TARGET_C;
 static uint16_t s_alarmLatches = 0;
 
+// Validación de entradas guardadas (checklist de revisión §2): los límites
+// salen del receptor más restrictivo (WPA2: 8..63 caracteres imprimibles).
+static bool isPrintableAscii(const char* value) {
+    if (value == nullptr) {
+        return true;
+    }
+    for (const unsigned char* p = (const unsigned char*)value; *p != '\0'; p++) {
+        if (*p < 0x20 || *p > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool isValidApPassword(const char* value) {
+    if (value == nullptr) {
+        return false;
+    }
+    const size_t len = strlen(value);
+    if (len < AP_PASSWORD_MIN_LEN || len > SETTINGS_AP_PASS_MAX) {
+        return false;
+    }
+    return isPrintableAscii(value);
+}
+
+// Verifica que el string quede realmente persistido y se relea igual.
+// Preferences::putString() devuelve 0 tanto si falla como si el valor es
+// vacío, así que el retorno solo no alcanza (checklist §4).
+static bool nvsWriteString(const char* key, const char* value) {
+    const String expected = (value != nullptr) ? String(value) : String("");
+    Preferences prefs;
+    if (!prefs.begin(NVS_NAMESPACE, false)) {
+        Serial.printf("[CFG] ERROR: no se pudo abrir NVS para '%s'\n", key);
+        return false;
+    }
+    prefs.putString(key, expected);
+    prefs.end();
+
+    Preferences check;
+    if (!check.begin(NVS_NAMESPACE, true)) {
+        Serial.printf("[CFG] ERROR: no se pudo releer NVS para '%s'\n", key);
+        return false;
+    }
+    const String readBack = check.getString(key, "\x01");
+    check.end();
+    if (readBack != expected) {
+        Serial.printf("[CFG] ERROR: NVS no conservo '%s' (escrito %u, leido %u)\n",
+                      key, (unsigned)expected.length(), (unsigned)readBack.length());
+        return false;
+    }
+    return true;
+}
+
+// Los escritores numéricos devuelven 0 si NVS falla; el log de éxito solo
+// debe salir si la escritura se confirmó.
+static bool nvsWriteOk(const char* key, size_t written) {
+    if (written == 0) {
+        Serial.printf("[CFG] ERROR: NVS no escribio '%s'\n", key);
+        return false;
+    }
+    return true;
+}
+
 void settingsInit() {
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, true);  // read-only
@@ -56,6 +119,12 @@ void settingsInit() {
 
     String apPass = prefs.getString("ap_pass", "");
     apPass.toCharArray(s_apPass, sizeof(s_apPass));
+    // Clave AP corrupta/heredada fuera de rango WPA2: ignorarla en RAM para
+    // que el portal derive la clave de la MAC y el AP siempre pueda levantarse.
+    if (s_apPass[0] != '\0' && !isValidApPassword(s_apPass)) {
+        Serial.println("[CFG] Clave AP guardada invalida: se ignora (se usara la derivada)");
+        s_apPass[0] = '\0';
+    }
     // Si la clave no existe en NVS se usa el claim_code de fábrica (config.h).
     String claim = prefs.getString("claim_code", DEFAULT_CLAIM_CODE);
     claim.toCharArray(s_claimCode, sizeof(s_claimCode));
@@ -110,18 +179,23 @@ const char* settingsGetWifiPassword() {
 }
 
 void settingsSetWifi(const char* ssid, const char* password) {
-    strncpy(s_wifiSsid, ssid ? ssid : "", sizeof(s_wifiSsid) - 1);
+    const char* s = (ssid != nullptr) ? ssid : "";
+    const char* p = (password != nullptr) ? password : "";
+    if (strlen(s) > SETTINGS_SSID_MAX || strlen(p) > SETTINGS_PASS_MAX) {
+        Serial.println("[CFG] Credenciales WiFi invalidas (SSID<=32, clave<=63): se conservan");
+        return;
+    }
+    strncpy(s_wifiSsid, s, sizeof(s_wifiSsid) - 1);
     s_wifiSsid[sizeof(s_wifiSsid) - 1] = '\0';
-    strncpy(s_wifiPass, password ? password : "", sizeof(s_wifiPass) - 1);
+    strncpy(s_wifiPass, p, sizeof(s_wifiPass) - 1);
     s_wifiPass[sizeof(s_wifiPass) - 1] = '\0';
 
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString("wifi_ssid", s_wifiSsid);
-    prefs.putString("wifi_pass", s_wifiPass);
-    prefs.end();
-
-    Serial.println("[CFG] Credenciales WiFi guardadas en NVS");
+    if (nvsWriteString("wifi_ssid", s_wifiSsid) &&
+        nvsWriteString("wifi_pass", s_wifiPass)) {
+        Serial.println("[CFG] Credenciales WiFi guardadas en NVS");
+    } else {
+        Serial.println("[CFG] ERROR: credenciales WiFi no persistieron (solo en RAM)");
+    }
 }
 
 void settingsEraseWifi() {
@@ -194,12 +268,16 @@ void settingsSetZones(uint8_t substrateZones, uint8_t sprinklerZones) {
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putUInt("sub_zones", s_substrateZones);
-    prefs.putUInt("spr_zones", s_sprinklerZones);
+    const bool okZones = nvsWriteOk("sub_zones", prefs.putUInt("sub_zones", s_substrateZones)) &&
+                         nvsWriteOk("spr_zones", prefs.putUInt("spr_zones", s_sprinklerZones));
     prefs.end();
 
-    Serial.printf("[CFG] Zonas guardadas: sustrato=%u, aspersión=%u\n",
-                  s_substrateZones, s_sprinklerZones);
+    if (okZones) {
+        Serial.printf("[CFG] Zonas guardadas: sustrato=%u, aspersión=%u\n",
+                      s_substrateZones, s_sprinklerZones);
+    } else {
+        Serial.println("[CFG] ERROR: zonas no persistieron (solo en RAM)");
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -223,11 +301,13 @@ void settingsSetEnabledChannelsMask(uint16_t mask) {
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putUInt("ch_en", s_enabledChannelsMask);
+    const bool ok = nvsWriteOk("ch_en", prefs.putUInt("ch_en", s_enabledChannelsMask));
     prefs.end();
 
-    Serial.printf("[CFG] Canales habilitados guardados: 0x%02X\n",
-                  (unsigned int)s_enabledChannelsMask);
+    if (ok) {
+        Serial.printf("[CFG] Canales habilitados guardados: 0x%02X\n",
+                      (unsigned int)s_enabledChannelsMask);
+    }
 }
 
 void settingsSetChannelEnabled(RelayChannel channel, bool enabled) {
@@ -261,10 +341,12 @@ void settingsSetBedTargetC(float targetC) {
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putFloat("bed_target", s_bedTargetC);
+    const bool ok = nvsWriteOk("bed_target", prefs.putFloat("bed_target", s_bedTargetC));
     prefs.end();
 
-    Serial.printf("[CFG] Setpoint de cama guardado: %.1f C\n", s_bedTargetC);
+    if (ok) {
+        Serial.printf("[CFG] Setpoint de cama guardado: %.1f C\n", s_bedTargetC);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -283,11 +365,13 @@ void settingsSetAlarmLatches(uint16_t mask) {
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putUInt("alarm_latch", s_alarmLatches);
+    const bool ok = nvsWriteOk("alarm_latch", prefs.putUInt("alarm_latch", s_alarmLatches));
     prefs.end();
 
-    Serial.printf("[CFG] Latches de alarma guardados: 0x%04X\n",
-                  (unsigned int)s_alarmLatches);
+    if (ok) {
+        Serial.printf("[CFG] Latches de alarma guardados: 0x%04X\n",
+                      (unsigned int)s_alarmLatches);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -299,27 +383,24 @@ const char* settingsGetApPassword() {
 }
 
 void settingsSetApPassword(const char* password) {
-    const size_t len = (password != nullptr) ? strlen(password) : 0;
+    const String value = (password != nullptr) ? String(password) : String("");
 
-    // "" restaura la clave derivada de la MAC; si no, exigir 8..63.
-    if (len > 0 && (len < AP_PASSWORD_MIN_LEN || len > SETTINGS_AP_PASS_MAX)) {
+    // "" restaura la clave derivada de la MAC; si no, exigir 8..63 imprimibles.
+    if (value.length() > 0 && !isValidApPassword(value.c_str())) {
         Serial.printf("[CFG] Clave AP invalida (%u caracteres): se conserva\n",
-                      (unsigned)len);
+                      (unsigned)value.length());
         return;
     }
-    if (strcmp(s_apPass, password ? password : "") == 0) {
+    if (value == s_apPass) {
         return;  // sin cambios: no desgastar NVS
     }
 
-    strncpy(s_apPass, password ? password : "", sizeof(s_apPass) - 1);
-    s_apPass[sizeof(s_apPass) - 1] = '\0';
-
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString("ap_pass", s_apPass);
-    prefs.end();
-
-    Serial.printf("[CFG] Clave AP guardada (%u caracteres)\n", (unsigned)len);
+    value.toCharArray(s_apPass, sizeof(s_apPass));
+    if (nvsWriteString("ap_pass", s_apPass)) {
+        Serial.printf("[CFG] Clave AP guardada (%u caracteres)\n", (unsigned)value.length());
+    } else {
+        Serial.println("[CFG] ERROR: clave AP no persistio (solo en RAM)");
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -339,18 +420,23 @@ const char* settingsGetApiToken() {
 }
 
 void settingsSetDeviceIdentity(const char* deviceId, const char* apiToken) {
-    strncpy(s_deviceId, deviceId ? deviceId : "", sizeof(s_deviceId) - 1);
+    const char* id = (deviceId != nullptr) ? deviceId : "";
+    const char* tok = (apiToken != nullptr) ? apiToken : "";
+    if (strlen(id) > SETTINGS_ID_MAX || strlen(tok) > SETTINGS_TOKEN_MAX) {
+        Serial.println("[CFG] Identidad invalida (device_id<=64, token<=128): se conserva");
+        return;
+    }
+    strncpy(s_deviceId, id, sizeof(s_deviceId) - 1);
     s_deviceId[sizeof(s_deviceId) - 1] = '\0';
-    strncpy(s_apiToken, apiToken ? apiToken : "", sizeof(s_apiToken) - 1);
+    strncpy(s_apiToken, tok, sizeof(s_apiToken) - 1);
     s_apiToken[sizeof(s_apiToken) - 1] = '\0';
 
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString("device_id", s_deviceId);
-    prefs.putString("api_token", s_apiToken);
-    prefs.end();
-
-    Serial.println("[CFG] Identidad del dispositivo guardada en NVS");
+    if (nvsWriteString("device_id", s_deviceId) &&
+        nvsWriteString("api_token", s_apiToken)) {
+        Serial.println("[CFG] Identidad del dispositivo guardada en NVS");
+    } else {
+        Serial.println("[CFG] ERROR: identidad no persistio (solo en RAM)");
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -362,19 +448,22 @@ const char* settingsGetClaimCode() {
 }
 
 void settingsSetClaimCode(const char* claimCode) {
-    if (strcmp(s_claimCode, claimCode ? claimCode : "") == 0) {
+    const String value = (claimCode != nullptr) ? String(claimCode) : String("");
+    if (value.length() > SETTINGS_CLAIM_MAX || !isPrintableAscii(value.c_str())) {
+        Serial.println("[CFG] claim_code invalido (max 32, ASCII imprimible): se conserva");
+        return;
+    }
+    if (value == s_claimCode) {
         return;  // sin cambios: no desgastar NVS
     }
-    strncpy(s_claimCode, claimCode ? claimCode : "", sizeof(s_claimCode) - 1);
-    s_claimCode[sizeof(s_claimCode) - 1] = '\0';
+    value.toCharArray(s_claimCode, sizeof(s_claimCode));
 
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString("claim_code", s_claimCode);
-    prefs.end();
-
-    Serial.printf("[CFG] claim_code guardado (%u caracteres)\n",
-                  (unsigned)strlen(s_claimCode));
+    if (nvsWriteString("claim_code", s_claimCode)) {
+        Serial.printf("[CFG] claim_code guardado (%u caracteres)\n",
+                      (unsigned)value.length());
+    } else {
+        Serial.println("[CFG] ERROR: claim_code no persistio (solo en RAM)");
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -393,11 +482,14 @@ void settingsSetConfigSource(ConfigSource source) {
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putUChar("cfg_source", (uint8_t)s_configSource);
+    const bool ok = nvsWriteOk("cfg_source",
+                               prefs.putUChar("cfg_source", (uint8_t)s_configSource));
     prefs.end();
 
-    Serial.printf("[CFG] Fuente de configuracion: %s\n",
-                  (s_configSource == ConfigSource::LOCAL) ? "local" : "backend");
+    if (ok) {
+        Serial.printf("[CFG] Fuente de configuracion: %s\n",
+                      (s_configSource == ConfigSource::LOCAL) ? "local" : "backend");
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -409,15 +501,31 @@ const char* settingsGetBackendUrl() {
 }
 
 void settingsSetBackendUrl(const char* url) {
-    strncpy(s_backendUrl, url ? url : "", sizeof(s_backendUrl) - 1);
-    s_backendUrl[sizeof(s_backendUrl) - 1] = '\0';
+    String value = (url != nullptr) ? String(url) : String("");
+    value.trim();
+    bool valid = value.length() <= SETTINGS_BACKEND_URL_MAX && isPrintableAscii(value.c_str());
+    if (valid && value.length() > 0) {
+        const bool https = value.startsWith("https://");
+        if (!https && !value.startsWith("http://")) {
+            valid = false;
+        } else if (value.length() <= (size_t)(https ? 8 : 7)) {
+            valid = false;  // solo el esquema, sin host
+        }
+    }
+    if (!valid) {
+        Serial.println("[CFG] backend_url invalida (http:// o https://, max 200): se conserva");
+        return;
+    }
+    if (value == s_backendUrl) {
+        return;
+    }
+    value.toCharArray(s_backendUrl, sizeof(s_backendUrl));
 
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString("backend_url", s_backendUrl);
-    prefs.end();
-
-    Serial.printf("[CFG] backend_url guardada: '%s'\n", s_backendUrl);
+    if (nvsWriteString("backend_url", s_backendUrl)) {
+        Serial.printf("[CFG] backend_url guardada: '%s'\n", s_backendUrl);
+    } else {
+        Serial.println("[CFG] ERROR: backend_url no persistio (solo en RAM)");
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -429,19 +537,31 @@ const char* settingsGetWsUrl() {
 }
 
 void settingsSetWsUrl(const char* url) {
-    const char* value = (url != nullptr) ? url : "";
-    if (strcmp(s_wsUrl, value) == 0) {
+    String value = (url != nullptr) ? String(url) : String("");
+    value.trim();
+    bool valid = value.length() <= SETTINGS_WS_URL_MAX && isPrintableAscii(value.c_str());
+    if (valid && value.length() > 0) {
+        const bool wss = value.startsWith("wss://");
+        if (!wss && !value.startsWith("ws://")) {
+            valid = false;
+        } else if (value.length() <= (size_t)(wss ? 6 : 5)) {
+            valid = false;  // solo el esquema, sin host
+        }
+    }
+    if (!valid) {
+        Serial.println("[CFG] ws_url invalida (ws:// o wss://, max 200): se conserva");
         return;
     }
-    strncpy(s_wsUrl, value, sizeof(s_wsUrl) - 1);
-    s_wsUrl[sizeof(s_wsUrl) - 1] = '\0';
+    if (value == s_wsUrl) {
+        return;
+    }
+    value.toCharArray(s_wsUrl, sizeof(s_wsUrl));
 
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString("ws_url", s_wsUrl);
-    prefs.end();
-
-    Serial.printf("[CFG] ws_url guardada: '%s'\n", s_wsUrl);
+    if (nvsWriteString("ws_url", s_wsUrl)) {
+        Serial.printf("[CFG] ws_url guardada: '%s'\n", s_wsUrl);
+    } else {
+        Serial.println("[CFG] ERROR: ws_url no persistio (solo en RAM)");
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -464,10 +584,12 @@ void settingsSetTimezoneOffsetMin(int16_t minutes) {
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putShort("tz_off", s_timezoneOffsetMin);
+    const bool ok = nvsWriteOk("tz_off", prefs.putShort("tz_off", s_timezoneOffsetMin));
     prefs.end();
 
-    Serial.printf("[CFG] Offset horario guardado: %d min\n", (int)s_timezoneOffsetMin);
+    if (ok) {
+        Serial.printf("[CFG] Offset horario guardado: %d min\n", (int)s_timezoneOffsetMin);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -489,11 +611,14 @@ void settingsSetConfigVersion(uint32_t version, bool force) {
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putUInt("cfg_version", s_configVersion);
+    const bool ok = nvsWriteOk("cfg_version",
+                               prefs.putUInt("cfg_version", s_configVersion));
     prefs.end();
 
-    Serial.printf("[CFG] config_version actualizada a %lu%s\n",
-                  (unsigned long)s_configVersion, force ? " (force)" : "");
+    if (ok) {
+        Serial.printf("[CFG] config_version actualizada a %lu%s\n",
+                      (unsigned long)s_configVersion, force ? " (force)" : "");
+    }
 }
 
 uint32_t settingsGetLocalVersion() {
@@ -505,9 +630,11 @@ void settingsBumpLocalVersion() {
 
     Preferences prefs;
     prefs.begin(NVS_NAMESPACE, false);
-    prefs.putUInt("local_ver", s_localVersion);
+    const bool ok = nvsWriteOk("local_ver", prefs.putUInt("local_ver", s_localVersion));
     prefs.end();
 
-    Serial.printf("[CFG] Perfil local version = %lu\n",
-                  (unsigned long)s_localVersion);
+    if (ok) {
+        Serial.printf("[CFG] Perfil local version = %lu\n",
+                      (unsigned long)s_localVersion);
+    }
 }

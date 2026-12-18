@@ -116,7 +116,25 @@ claim. Después del claim, el `device_id` lo asigna el backend.
 
 ---
 
-## 6. Problemas frecuentes
+## 6. Si el portal no aparece o no conecta
+
+- **WiFi guardada equivocada:** el equipo sale a NORMAL, intenta 60 s y reabre
+  el portal solo. Volver a conectarse al AP y corregir el SSID/clave. La
+  automatización sigue activa mientras tanto.
+- **Botón Config (GPIO39):** un pulsación breve en NORMAL reabre el portal.
+- **Sin credenciales WiFi:** el equipo se queda en modo Portal (no se va a
+  NORMAL a ciegas); la AP sigue disponible para cargar la red.
+- **Portal guarda pero el navegador corta:** tras "Guardar" el AP se cierra
+  ~1 s después para que llegue la respuesta completa; si el celular salta de
+  red justo ahí, el guardado ya se aplicó.
+- **Reset de fábrica sin web:** mantener Config 10 s desde el encendido,
+  soltar y pulsar Confirmar dentro de los 5 s (requiere pull-up externo de
+  10 kΩ en GPIO39 y GPIO36).
+- **Validaciones del portal:** SSID hasta 32 caracteres, clave WiFi hasta 63,
+  clave AP 8–63 imprimibles, URLs `http(s)://` / `ws(s)://` hasta 200. Un valor
+  inválido se conserva el anterior y queda en el log serie.
+
+## 7. Problemas frecuentes
 
 | Síntoma | Causa | Solución |
 |---|---|---|

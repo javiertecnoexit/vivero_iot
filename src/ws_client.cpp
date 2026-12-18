@@ -1263,6 +1263,11 @@ bool claimDevice() {
     if (finalId.length() == 0) {
         finalId = "vivero-" + macSuffix();
     }
+    if (finalId.length() > SETTINGS_ID_MAX || strlen(token) > SETTINGS_TOKEN_MAX) {
+        rememberError("claim: identidad demasiado larga");
+        s_nextClaimMs = millis() + WS_CLAIM_RETRY_MS;
+        return false;
+    }
     const char* wsUrl = root["ws_url"] | "";
     settingsSetDeviceIdentity(finalId.c_str(), token);
     if (wsUrl[0] != '\0') {
@@ -2253,8 +2258,13 @@ void handleWelcome(JsonObject payload) {
 
     const char* token = payload["token"] | "";
     if (token[0] != '\0' && strcmp(token, settingsGetApiToken()) != 0) {
-        settingsSetDeviceIdentity(settingsGetDeviceId(), token);
-        Serial.println("[WS] Token rotado por el backend");
+        if (strlen(token) <= SETTINGS_TOKEN_MAX &&
+            strlen(settingsGetDeviceId()) <= SETTINGS_ID_MAX) {
+            settingsSetDeviceIdentity(settingsGetDeviceId(), token);
+            Serial.println("[WS] Token rotado por el backend");
+        } else {
+            Serial.println("[WS] Token nuevo demasiado largo: se ignora");
+        }
     }
 
     s_backoffMs = 0;
@@ -2632,7 +2642,9 @@ void wsUpdate() {
     }
 
     if (s_state == LinkState::CONNECTING) {
-        if (millis() > s_connectDeadlineMs) {
+        // Restar con signo: millis() se desborda a los ~49,7 días y una
+        // comparación absoluta dejaría de vencer el timeout en ese punto.
+        if ((int32_t)(millis() - s_connectDeadlineMs) >= 0) {
             s_closingSession = true;
             s_ws.disconnect();
             scheduleRetry("timeout de conexion");
@@ -2669,14 +2681,19 @@ void wsUpdate() {
     s_noBackendLogged = false;
 
     if (!settingsHasDeviceIdentity()) {
-        if (millis() < s_nextClaimMs) {
+        // 0 = sin espera pendiente; si no, comparación con signo para
+        // sobrevivir el rollover de millis().
+        if (s_nextClaimMs != 0 && (int32_t)(millis() - s_nextClaimMs) < 0) {
             return;
         }
         s_state = LinkState::CLAIMING;
         const bool ok = claimDevice();
         s_state = LinkState::IDLE;
         if (!ok) {
-            if (s_nextClaimMs == 0) {
+            // claimDevice() programa su espera en los rechazos HTTP/JSON; en
+            // salidas tempranas (sin claim_code, URL inválida) no la toca.
+            // Asegurar backoff también ahí para no reintentar cada loop.
+            if (s_nextClaimMs == 0 || (int32_t)(millis() - s_nextClaimMs) >= 0) {
                 s_nextClaimMs = millis() + WS_CLAIM_RETRY_MS;
             }
         }

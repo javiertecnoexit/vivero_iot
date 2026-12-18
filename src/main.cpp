@@ -260,7 +260,9 @@ void loop() {
 
         if (stateMachineGetMode() == OperationMode::NORMAL) {
             // Auto-recuperación: sin credenciales o falla de WiFi > 60 s → portal.
-            if (s_autoOpenPortal || wifiClientTimedOut()) {
+            // Incluye el caso defensivo de quedarse en NORMAL sin credenciales:
+            // el portal mantiene la automatización activa y es la vía de carga.
+            if (!settingsHasWifiCredentials() || s_autoOpenPortal || wifiClientTimedOut()) {
                 Serial.println("[MAIN] Auto-recuperación: abriendo el portal");
                 stateMachineEnterConfig();
                 wsNotifyPortalEnter();

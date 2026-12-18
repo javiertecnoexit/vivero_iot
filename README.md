@@ -67,6 +67,7 @@ completo tarda ~4 min; los incrementales ~2 min.
 | `docs/03_reglas_y_plan.md` | reglas de control, NVS, plan por hitos y casos de prueba |
 | `docs/04_conexionado_y_componentes.md` | hoja de armado, BOM y verificaciones |
 | `docs/05_provisioning.md` | **grabar y provisionar placas**: script, defaults de fábrica, registro de equipos |
+| `docs/06_revision_checklist.md` | auditoría contra las fallas de campo (web cautiva, validación, NVS, timers) y correcciones |
 | `docs/diagrama_conexiones.svg` | diagrama general de conexionado |
 | `docs/diagrama_sensor_ventana.svg` | conexionado del sensor de ventana |
 | **`docs/equipo/`** | **onboarding y requerimientos para el equipo** |
